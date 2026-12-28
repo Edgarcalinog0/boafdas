@@ -46,7 +46,7 @@ local state = {
     extTarget      = nil,                   -- runtime only: enemy currently inside expanded hitbox
     noSpread = false,                       -- zero weapon spread: hip/air/move/bloom cone
     noRecoil = false,                       -- zero camera recoil kick
-    disableKillcam = false,                 -- block killcam recording/replay/rewatch on this client
+    disableKillcam = false,                 -- black-screen overlay while killcam replay plays on this client
     spreadBlocks = 0,                       -- runtime only: spread calls forced to 0
     noSpreadRewrites = 0,                   -- runtime only: Shoot dirs normalized
     recoilBlocks = 0,                       -- runtime only: recoil kicks neutralized
@@ -1069,15 +1069,13 @@ end
 -- function that produces the shot cone, pellet directions, local raycast and
 -- HUD bloom. No Recoil wraps Weapons.fire and rolls back the camera kick right
 -- after the shot so the next frame starts from the pre-shot yaw/pitch.
-local gunWeapons, gunWeaponsRetry = nil, 0
-local spreadHookOriginal, fireHookOriginal = nil, nil
-local noSpreadDir, noSpreadYaw, noSpreadPitch = nil, nil, nil
+local HOOK = { gunWeaponsRetry = 0, killcamRetry = 0, killcamSweepAt = 0 }
 
-local function resolveGunWeapons(force)
-    if gunWeapons then return gunWeapons end
+function HOOK.resolveGunWeapons(force)
+    if HOOK.gunWeapons then return HOOK.gunWeapons end
     local now = os.clock()
-    if not force and now < gunWeaponsRetry then return nil end
-    gunWeaponsRetry = now + 0.5
+    if not force and now < HOOK.gunWeaponsRetry then return nil end
+    HOOK.gunWeaponsRetry = now + 0.5
     local ok, mod = pcall(function()
         local ps = LocalPlayer:FindFirstChild("PlayerScripts")
         local gc = ps and ps:FindFirstChild("GunClient")
@@ -1085,39 +1083,38 @@ local function resolveGunWeapons(force)
         return w and require(w)
     end)
     if ok and type(mod) == "table" and type(mod.spread) == "function" and type(mod.fire) == "function" then
-        gunWeapons = mod
+        HOOK.gunWeapons = mod
     end
-    return gunWeapons
+    return HOOK.gunWeapons
 end
 
-local function ensureWeaponHooks()
-    local w = resolveGunWeapons(false)
+function HOOK.ensureWeaponHooks()
+    local w = HOOK.resolveGunWeapons(false)
     if not w then return end
-    if not spreadHookOriginal and type(w.spread) == "function" then
-        spreadHookOriginal = w.spread
+    if not HOOK.spreadOriginal and type(w.spread) == "function" then
+        HOOK.spreadOriginal = w.spread
         w.spread = function(data)
             if state.noSpread and not state.panic then
                 state.spreadBlocks = state.spreadBlocks + 1
                 return 0
             end
-            return spreadHookOriginal(data)
+            return HOOK.spreadOriginal(data)
         end
     end
-    if not fireHookOriginal and type(w.fire) == "function" then
-        fireHookOriginal = w.fire
+    if not HOOK.fireOriginal and type(w.fire) == "function" then
+        HOOK.fireOriginal = w.fire
         w.fire = function(data, equipped, now)
             if state.panic or (not state.noSpread and not state.noRecoil) then
-                return fireHookOriginal(data, equipped, now)
+                return HOOK.fireOriginal(data, equipped, now)
             end
             local st = aimState or resolveAimState(false)
-            if not st then return fireHookOriginal(data, equipped, now) end
+            if not st then return HOOK.fireOriginal(data, equipped, now) end
             local oldPitch, oldYaw = st.pitch, st.yaw
             local oldFovKick = st.fovKick
             local rec = st.rec
             local oldRecP, oldRecY, oldRecTp, oldRecTy = rec.p, rec.y, rec.tp, rec.ty
             local imp = st.vmImpulse
-            local oldImpZ, oldImpP, oldImpY, oldImpR = imp.z, imp.pitch, imp.yaw, imp.roll
-            local ok, result = pcall(fireHookOriginal, data, equipped, now)
+            local ok, result = pcall(HOOK.fireOriginal, data, equipped, now)
             if state.noSpread then
                 st.bloom = 0
             end
@@ -1135,20 +1132,46 @@ local function ensureWeaponHooks()
     end
 end
 
--- Killcam hook. Killcam lives in BRClient.Killcam as a shared module table;
--- Screens calls its fields by table lookup (store/take/play), so replacing
--- them blocks both the auto-replay on death and the WATCH KILLCAM rewatch
--- button. take() returning nil also keeps Killcam.last nil, which hides the
--- rewatch/report buttons on the death card.
-local killcamModule, killcamRetry = nil, 0
-local killcamOriginals = nil
-local killcamSweepAt = 0
+-- Killcam shade. BRClient.Killcam is a shared module table; Screens calls
+-- Killcam.play() for both the auto replay on death and the WATCH KILLCAM
+-- rewatch. Keep playback running normally, but put a full-screen black shade
+-- over the top while it plays so the killcam is a black screen instead of the
+-- killer's view.
+function HOOK.ensureKillcamShade()
+    if HOOK.killcamShade and HOOK.killcamShade.Parent then return HOOK.killcamShade end
+    local ok, gui = pcall(function()
+        local sg = Instance.new("ScreenGui")
+        sg.Name = "HEADLINER_KillcamShade"
+        sg.IgnoreGuiInset = true
+        sg.ResetOnSpawn = false
+        sg.DisplayOrder = 2147483646
+        sg.Enabled = false
+        local frame = Instance.new("Frame")
+        frame.Name = "Black"
+        frame.Size = UDim2.fromScale(1, 1)
+        frame.Position = UDim2.fromScale(0, 0)
+        frame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+        frame.BorderSizePixel = 0
+        frame.Active = true
+        frame.Parent = sg
+        sg.Parent = uiParent
+        return sg
+    end)
+    if ok then HOOK.killcamShade = gui end
+    return HOOK.killcamShade
+end
 
-local function resolveKillcam(force)
-    if killcamModule then return killcamModule end
+function HOOK.setKillcamShade(on)
+    local gui = HOOK.killcamShade
+    if not gui then return end
+    pcall(function() gui.Enabled = on end)
+end
+
+function HOOK.resolveKillcam(force)
+    if HOOK.killcamModule then return HOOK.killcamModule end
     local now = os.clock()
-    if not force and now < killcamRetry then return nil end
-    killcamRetry = now + 0.5
+    if not force and now < HOOK.killcamRetry then return nil end
+    HOOK.killcamRetry = now + 0.5
     local ok, mod = pcall(function()
         local ps = LocalPlayer:FindFirstChild("PlayerScripts")
         local br = ps and ps:FindFirstChild("BRClient")
@@ -1156,70 +1179,68 @@ local function resolveKillcam(force)
         return kc and require(kc)
     end)
     if ok and type(mod) == "table" then
-        killcamModule = mod
+        HOOK.killcamModule = mod
     end
-    return killcamModule
+    return HOOK.killcamModule
 end
 
-local function ensureKillcamHook()
-    local kc = resolveKillcam(false)
+function HOOK.ensureKillcamHook()
+    local kc = HOOK.resolveKillcam(false)
     if not kc then return end
-    if not killcamOriginals then
-        killcamOriginals = {
+    if not HOOK.killcamOriginals then
+        HOOK.killcamOriginals = {
             store = kc.store,
             take = kc.take,
             play = kc.play,
         }
-        if type(killcamOriginals.store) == "function" then
-            kc.store = function(pkt)
-                if state.disableKillcam and not state.panic then
-                    state.killcamBlocks = state.killcamBlocks + 1
-                    return
-                end
-                return killcamOriginals.store(pkt)
-            end
-        end
-        if type(killcamOriginals.take) == "function" then
-            kc.take = function()
-                if state.disableKillcam and not state.panic then
-                    state.killcamBlocks = state.killcamBlocks + 1
-                    return nil
-                end
-                return killcamOriginals.take()
-            end
-        end
-        if type(killcamOriginals.play) == "function" then
+        if type(HOOK.killcamOriginals.play) == "function" then
             kc.play = function(pkt, onDone)
                 if state.disableKillcam and not state.panic then
                     state.killcamBlocks = state.killcamBlocks + 1
-                    if onDone then task.spawn(onDone) end
+                    HOOK.setKillcamShade(true)
+                    local wrappedDone = onDone
+                    if type(onDone) == "function" then
+                        wrappedDone = function(...)
+                            if state.disableKillcam then HOOK.setKillcamShade(false) end
+                            return onDone(...)
+                        end
+                    end
+                    local ok, err = pcall(HOOK.killcamOriginals.play, pkt, wrappedDone)
+                    if not ok then
+                        HOOK.setKillcamShade(false)
+                        error(err, 0)
+                    end
                     return
                 end
-                return killcamOriginals.play(pkt, onDone)
+                HOOK.setKillcamShade(false)
+                return HOOK.killcamOriginals.play(pkt, onDone)
             end
         end
     end
 end
 
-local function sweepKillcamGui()
-    if not state.disableKillcam or state.panic then return end
-    local kc = killcamModule
-    if kc then
-        if kc.last ~= nil then kc.last = nil end
-        if type(kc.playing) == "function" and kc.playing() and type(kc.stop) == "function" then
-            pcall(kc.stop)
+function HOOK.sweepKillcamGui()
+    if not state.disableKillcam or state.panic then
+        HOOK.setKillcamShade(false)
+        return
+    end
+    local kc = HOOK.killcamModule
+    local active = false
+    if kc and type(kc.playing) == "function" then
+        local ok, playing = pcall(kc.playing)
+        if ok and playing then active = true end
+    end
+    if not active then
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        local kg = pg and pg:FindFirstChild("Killcam")
+        if kg and kg:IsA("ScreenGui") and kg.Enabled then
+            active = true
         end
     end
-    local pg = LocalPlayer:FindFirstChild("PlayerGui")
-    if not pg then return end
-    for _, d in ipairs(pg:GetDescendants()) do
-        if d.Name == "KillcamButton" and d:IsA("GuiButton") then
-            d.Visible = false
-        elseif d.Name == "Killcam" and d:IsA("ScreenGui") then
-            d.Enabled = false
-        end
-    end
+    HOOK.setKillcamShade(active)
 end
+
+HOOK.ensureKillcamShade()
 
 -- Precomputed redirect plans. Namecall hooks must not call any :method on
 -- instances while running: nested namecalls overwrite Roblox's cached
@@ -1243,20 +1264,22 @@ end
 local function updateSilentPlans()
     if not netRemote then netRemote = currentNetRemote() end
     if not aimViewRemote then aimViewRemote = currentAimViewRemote() end
-    ensureWeaponHooks()
-    ensureKillcamHook()
+    HOOK.ensureWeaponHooks()
+    HOOK.ensureKillcamHook()
     if state.disableKillcam then
         local now = os.clock()
-        if now >= killcamSweepAt then
-            killcamSweepAt = now + 0.25
-            sweepKillcamGui()
+        if now >= HOOK.killcamSweepAt then
+            HOOK.killcamSweepAt = now + 0.15
+            HOOK.sweepKillcamGui()
         end
+    elseif HOOK.killcamShade and HOOK.killcamShade.Enabled then
+        HOOK.setKillcamShade(false)
     end
     local camera = Workspace.CurrentCamera
     if not camera then return end
     local look = camera.CFrame.LookVector
-    noSpreadDir = look
-    noSpreadYaw, noSpreadPitch = dirToYawPitch(look)
+    HOOK.noSpreadDir = look
+    HOOK.noSpreadYaw, HOOK.noSpreadPitch = dirToYawPitch(look)
     local st = aimState or resolveAimState(false)
     if st and not state.panic then
         if state.noSpread then st.bloom = 0 end
@@ -1366,20 +1389,20 @@ local function rewriteShoot(args)
         plan, kind = magicViewPlan, "magic"
     end
     if not plan or not plan.part then
-        if state.noSpread and noSpreadDir then
+        if state.noSpread and HOOK.noSpreadDir then
             local dirs = args[4]
             if type(dirs) ~= "table" and typeof(dirs) ~= "Vector3" then return args end
             local newArgs = table.clone(args)
             if type(dirs) == "table" then
                 local newDirs = {}
-                for i = 1, #dirs do newDirs[i] = noSpreadDir end
-                if #newDirs > 0 then newArgs[4] = newDirs else newArgs[4] = noSpreadDir end
+                for i = 1, #dirs do newDirs[i] = HOOK.noSpreadDir end
+                if #newDirs > 0 then newArgs[4] = newDirs else newArgs[4] = HOOK.noSpreadDir end
             else
-                newArgs[4] = noSpreadDir
+                newArgs[4] = HOOK.noSpreadDir
             end
-            if noSpreadYaw then
-                newArgs[7] = noSpreadYaw
-                newArgs[8] = noSpreadPitch
+            if HOOK.noSpreadYaw then
+                newArgs[7] = HOOK.noSpreadYaw
+                newArgs[8] = HOOK.noSpreadPitch
             end
             state.noSpreadRewrites = state.noSpreadRewrites + 1
             return newArgs
@@ -3157,15 +3180,15 @@ do
     addFeature("Always aim", "Combat", "Aimbot", rAlways)
     addFeature("Visibility Check", "Combat", "Aimbot", rVis)
     local killcamCard = makeCard(combatPage, 4, "Killcam")
-    local rNoKillcam = makeToggleRow(killcamCard, 1, "Disable Killcam", function()
+    local rNoKillcam = makeToggleRow(killcamCard, 1, "Black Screen Killcam", function()
         return state.disableKillcam
     end, function()
         state.disableKillcam = not state.disableKillcam
-    end, "blocks killcam replay and the rewatch button")
+    end, "covers killcam replay with a black screen")
 
     addFeature("No Spread", "Combat", "No Spread", rNoSpread)
     addFeature("No Recoil", "Combat", "No Spread", rNoRecoil)
-    addFeature("Disable Killcam", "Combat", "Killcam", rNoKillcam)
+    addFeature("Black Screen Killcam", "Combat", "Killcam", rNoKillcam)
 end
 
 -- Visuals ------------------------------------------------------------------
@@ -3400,7 +3423,7 @@ do
         "- Extended Hitbox: nearby shots around an enemy redirect to the chosen part (Head / Chest / Body), works on players and bots.",
         "- No Spread: zero weapon spread (hip, air, movement, bloom) so every shot follows the exact aim direction.",
         "- No Recoil: removes the camera kick and viewmodel recoil on every shot.",
-        "- Disable Killcam: blocks killcam replay and the WATCH KILLCAM rewatch button on this client.",
+        "- Black Screen Killcam: shows a full-screen black overlay while killcam replay runs on this client.",
         "- UI Toggle: configurable hotkey opens or closes the menu (default C, capture in Settings).",
         "- Configs: Save / Load / Delete / Refresh, Export / Import, Auto Load / Auto Save.",
     }, "\n"), COLORS.Muted, false)
@@ -4453,21 +4476,25 @@ local function destroy()
         aimState.onRangeHit = rangeHookOriginal
         rangeHookOriginal = nil
     end
-    if gunWeapons then
-        if spreadHookOriginal then
-            pcall(function() gunWeapons.spread = spreadHookOriginal end)
+    if HOOK.gunWeapons then
+        if HOOK.spreadOriginal then
+            pcall(function() HOOK.gunWeapons.spread = HOOK.spreadOriginal end)
         end
-        if fireHookOriginal then
-            pcall(function() gunWeapons.fire = fireHookOriginal end)
-        end
-    end
-    spreadHookOriginal, fireHookOriginal = nil, nil
-    if killcamModule and killcamOriginals then
-        for key, fn in pairs(killcamOriginals) do
-            pcall(function() killcamModule[key] = fn end)
+        if HOOK.fireOriginal then
+            pcall(function() HOOK.gunWeapons.fire = HOOK.fireOriginal end)
         end
     end
-    killcamOriginals = nil
+    HOOK.spreadOriginal, HOOK.fireOriginal = nil, nil
+    if HOOK.killcamModule and HOOK.killcamOriginals then
+        for key, fn in pairs(HOOK.killcamOriginals) do
+            pcall(function() HOOK.killcamModule[key] = fn end)
+        end
+    end
+    HOOK.killcamOriginals = nil
+    if HOOK.killcamShade then
+        pcall(function() HOOK.killcamShade:Destroy() end)
+        HOOK.killcamShade = nil
+    end
     pcall(RunService.UnbindFromRenderStep, RunService, "HEADLINER_AIM")
     pcall(RunService.UnbindFromRenderStep, RunService, "HEADLINER_ESP")
     pcall(RunService.UnbindFromRenderStep, RunService, "HEADLINER_SILENT")
@@ -4506,8 +4533,9 @@ if getgenv then
                 noSpreadRewrites = state.noSpreadRewrites,
                 recoilBlocks = state.recoilBlocks,
                 killcamBlocks = state.killcamBlocks,
-                killcamHooked = killcamOriginals ~= nil,
-                weaponHooked = spreadHookOriginal ~= nil and fireHookOriginal ~= nil,
+                killcamShade = HOOK.killcamShade ~= nil and HOOK.killcamShade.Enabled == true,
+                killcamHooked = HOOK.killcamOriginals ~= nil,
+                weaponHooked = HOOK.spreadOriginal ~= nil and HOOK.fireOriginal ~= nil,
                 silentRewrites = state.silentRewrites,
                 magicRewrites = state.magicRewrites,
                 extRewrites = state.extRewrites,
