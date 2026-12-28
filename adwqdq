@@ -44,6 +44,8 @@ local state = {
     extHitboxExpand = 2,                    -- extra studs around every enemy part
     extHitboxTarget = "Head",               -- "Head" | "Chest" | "Body"
     extTarget      = nil,                   -- runtime only: enemy currently inside expanded hitbox
+    wallPierce = false,                     -- bullets ignore obstacles and redirect to enemy behind walls
+    wallRewrites = 0,                       -- runtime only: wall-pierce shots rewritten
     noSpread = false,                       -- zero weapon spread: hip/air/move/bloom cone
     noRecoil = false,                       -- zero camera recoil kick
     disableKillcam = false,                 -- black-screen overlay while killcam replay plays on this client
@@ -146,6 +148,7 @@ local function captureConfig()
         extHitbox = state.extHitbox,
         extHitboxExpand = state.extHitboxExpand,
         extHitboxTarget = state.extHitboxTarget,
+        wallPierce = state.wallPierce,
         noSpread = state.noSpread,
         noRecoil = state.noRecoil,
         disableKillcam = state.disableKillcam,
@@ -188,6 +191,7 @@ local function applyConfig(cfg)
     if type(cfg.extHitboxTarget) == "string" and hasOption(SILENT_TARGET_OPTIONS, cfg.extHitboxTarget) then
         state.extHitboxTarget = cfg.extHitboxTarget
     end
+    if type(cfg.wallPierce) == "boolean" then state.wallPierce = cfg.wallPierce end
     if type(cfg.noSpread) == "boolean" then state.noSpread = cfg.noSpread end
     if type(cfg.noRecoil) == "boolean" then state.noRecoil = cfg.noRecoil end
     if type(cfg.disableKillcam) == "boolean" then state.disableKillcam = cfg.disableKillcam end
@@ -776,7 +780,7 @@ end
 
 -- Silent aim target: same FOV cone and filters as the visual aimbot, but
 -- returns the enemy, aim point and the exact part the shot should register on.
-local function findFovTarget(camera, mode)
+local function findFovTarget(camera, mode, ignoreVis)
     local vp = camera.ViewportSize
     local cx, cy = vp.X * 0.5, vp.Y * 0.5
     local camPos = camera.CFrame.Position
@@ -792,7 +796,7 @@ local function findFovTarget(camera, mode)
                 point = point + ent.root.AssemblyLinearVelocity * (dist / CONFIG.bulletSpeed)
             end
             local sp = camera:WorldToViewportPoint(point)
-            if sp.Z > 0 and (not state.visCheck or raycastVisible(camera, ent, point)) then
+            if sp.Z > 0 and (ignoreVis or not state.visCheck or raycastVisible(camera, ent, point)) then
                 local dx, dy = sp.X - cx, sp.Y - cy
                 local d2 = dx * dx + dy * dy
                 if d2 <= fov2 then
@@ -813,6 +817,42 @@ end
 
 local function findSilentTarget(camera)
     return findFovTarget(camera, state.silentTarget)
+end
+
+-- Wall pierce target: same FOV cone, but obstacles never filter the shot.
+-- The remote rewrite then sends the enemy part as the hit, so the obstacle
+-- the local ray stopped on does not stop the server-side hit.
+local function findWallPierceTarget(camera)
+    return findFovTarget(camera, state.target, true)
+end
+
+-- The server re-checks the shot line, so a wall-pierce shot also slides its
+-- origin along the same aim line until the ray to the target is clear. The
+-- direction and yaw/pitch stay identical, only the start point moves past the
+-- obstacle.
+local function findClearShotOrigin(camera, model, point)
+    local origin = camera.CFrame.Position
+    local delta = point - origin
+    local dist = delta.Magnitude
+    if dist < 0.05 then return origin end
+    local dir = delta.Unit
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local filter = {}
+    if model then filter[#filter + 1] = model end
+    if LocalPlayer.Character then filter[#filter + 1] = LocalPlayer.Character end
+    if typeof(camera) == "Instance" then filter[#filter + 1] = camera end
+    params.FilterDescendantsInstances = filter
+    params.IgnoreWater = true
+    local shift = 0
+    for _ = 1, 16 do
+        local start = origin + dir * shift
+        local hit = Workspace:Raycast(start, point - start, params)
+        if not hit then return start end
+        shift += hit.Distance + 0.3
+        if shift >= dist - 1 then return nil end
+    end
+    return nil
 end
 
 -- The game owns the camera. GunClient.CameraState keeps its own yaw/pitch
@@ -1250,6 +1290,7 @@ HOOK.ensureKillcamShade()
 local silentPlan = nil
 local magicViewPlan = nil
 local extPlan = nil
+local wallPlan = nil
 
 local function partInModel(part, model)
     if not model or typeof(part) ~= "Instance" then return false end
@@ -1295,6 +1336,7 @@ local function updateSilentPlans()
         silentPlan = nil
         magicViewPlan = nil
         extPlan = nil
+        wallPlan = nil
         state.extTarget = nil
         return
     end
@@ -1361,6 +1403,31 @@ local function updateSilentPlans()
         extPlan = nil
         state.extTarget = nil
     end
+    if state.wallPierce then
+        local hit = findWallPierceTarget(camera)
+        if hit and hit.part then
+            local yaw, pitch = aimAnglesTo(camera, camera.CFrame.Position, hit.point)
+            if yaw then
+                local model = hit.ent and hit.ent.model
+                local clearOrigin = findClearShotOrigin(camera, model, hit.point)
+                wallPlan = {
+                    model = model,
+                    part = hit.part,
+                    point = hit.point,
+                    yaw = yaw,
+                    pitch = pitch,
+                    origin = clearOrigin,
+                    shift = clearOrigin and (clearOrigin - camera.CFrame.Position).Magnitude or 0,
+                }
+            elseif wallPlan then
+                wallPlan = nil
+            end
+        else
+            wallPlan = nil
+        end
+    else
+        wallPlan = nil
+    end
 end
 
 local function rewriteShoot(args)
@@ -1384,6 +1451,8 @@ local function rewriteShoot(args)
         plan, kind = silentPlan, "silent"
     elseif state.extHitbox and extPlan then
         plan, kind = extPlan, "extended"
+    elseif state.wallPierce and wallPlan then
+        plan, kind = wallPlan, "pierce"
     elseif state.magicBullet and magicViewPlan and originalHit
         and partInModel(originalHit, magicViewPlan.model) then
         plan, kind = magicViewPlan, "magic"
@@ -1410,12 +1479,15 @@ local function rewriteShoot(args)
         return args
     end
     local targetPart, targetPoint = plan.part, plan.point
-    local delta = targetPoint - origin
+    local shotOrigin = origin
+    if kind == "pierce" and plan.origin then shotOrigin = plan.origin end
+    local delta = targetPoint - shotOrigin
     if delta.Magnitude < 1e-4 then return args end
     local dir = delta.Unit
     local yaw, pitch = plan.yaw, plan.pitch
 
     local newArgs = table.clone(args)
+    if shotOrigin ~= origin then newArgs[3] = shotOrigin end
     local dirs = newArgs[4]
     local hits = newArgs[5]
     if type(dirs) == "table" then
@@ -1442,6 +1514,9 @@ local function rewriteShoot(args)
     elseif kind == "extended" then
         state.extRewrites = state.extRewrites + 1
         state.lastRewrite = "extended:" .. tostring(targetPart.Name)
+    elseif kind == "pierce" then
+        state.wallRewrites = state.wallRewrites + 1
+        state.lastRewrite = "pierce:" .. tostring(targetPart.Name)
     else
         state.magicRewrites = state.magicRewrites + 1
         state.lastRewrite = "magic:" .. tostring(targetPart.Name)
@@ -1457,6 +1532,8 @@ local function rewriteAimView(args)
         plan = silentPlan
     elseif state.extHitbox and extPlan then
         plan = extPlan
+    elseif state.wallPierce and wallPlan then
+        plan = wallPlan
     elseif state.magicBullet then
         plan = magicViewPlan
     end
@@ -1511,7 +1588,7 @@ ensureRangeHook = function()
     if not st or type(st.onRangeHit) ~= "function" then return end
     rangeHookOriginal = st.onRangeHit
     st.onRangeHit = function(result, data, origin)
-        if not state.panic and result and (state.aimSilent or state.extHitbox or state.magicBullet) then
+        if not state.panic and (result or (state.wallPierce and wallPlan)) and (state.aimSilent or state.extHitbox or state.wallPierce or state.magicBullet) then
             local targetPart, kind = nil, nil
             if state.aimSilent then
                 local camera = Workspace.CurrentCamera
@@ -1525,7 +1602,10 @@ ensureRangeHook = function()
             if not targetPart and state.extHitbox and extPlan and extPlan.part then
                 targetPart, kind = extPlan.part, "extended"
             end
-            if not targetPart and state.magicBullet and result.Instance then
+            if not targetPart and state.wallPierce and wallPlan and wallPlan.part then
+                targetPart, kind = wallPlan.part, "pierce"
+            end
+            if not targetPart and state.magicBullet and result and result.Instance then
                 local model = enemyModelFromPart(result.Instance)
                 if model then
                     local part = pickHitPart(model, state.magicTarget)
@@ -1543,6 +1623,9 @@ ensureRangeHook = function()
                 elseif kind == "extended" then
                     state.extRewrites = state.extRewrites + 1
                     state.lastRewrite = "extended(range):" .. tostring(targetPart.Name)
+                elseif kind == "pierce" then
+                    state.wallRewrites = state.wallRewrites + 1
+                    state.lastRewrite = "pierce(range):" .. tostring(targetPart.Name)
                 else
                     state.magicRewrites = state.magicRewrites + 1
                     state.lastRewrite = "magic(range):" .. tostring(targetPart.Name)
@@ -3179,7 +3262,13 @@ do
     addFeature("Target", "Combat", "Aimbot", rTarget)
     addFeature("Always aim", "Combat", "Aimbot", rAlways)
     addFeature("Visibility Check", "Combat", "Aimbot", rVis)
-    local killcamCard = makeCard(combatPage, 4, "Killcam")
+    local pierceCard = makeCard(combatPage, 4, "Bullets")
+    local rWallPierce = makeToggleRow(pierceCard, 1, "Wall Pierce", function()
+        return state.wallPierce
+    end, function()
+        state.wallPierce = not state.wallPierce
+    end, "bullets pass through obstacles and hit enemies behind walls")
+    local killcamCard = makeCard(combatPage, 5, "Killcam")
     local rNoKillcam = makeToggleRow(killcamCard, 1, "Black Screen Killcam", function()
         return state.disableKillcam
     end, function()
@@ -3188,6 +3277,8 @@ do
 
     addFeature("No Spread", "Combat", "No Spread", rNoSpread)
     addFeature("No Recoil", "Combat", "No Spread", rNoRecoil)
+    addFeature("Wall Pierce", "Combat", "Bullets", rWallPierce)
+    addFeature("Bullet Pierce", "Combat", "Bullets", rWallPierce)
     addFeature("Black Screen Killcam", "Combat", "Killcam", rNoKillcam)
 end
 
@@ -3423,6 +3514,7 @@ do
         "- Extended Hitbox: nearby shots around an enemy redirect to the chosen part (Head / Chest / Body), works on players and bots.",
         "- No Spread: zero weapon spread (hip, air, movement, bloom) so every shot follows the exact aim direction.",
         "- No Recoil: removes the camera kick and viewmodel recoil on every shot.",
+        "- Wall Pierce: bullets pass through walls and obstacles to hit enemies behind them.",
         "- Black Screen Killcam: shows a full-screen black overlay while killcam replay runs on this client.",
         "- UI Toggle: configurable hotkey opens or closes the menu (default C, capture in Settings).",
         "- Configs: Save / Load / Delete / Refresh, Export / Import, Auto Load / Auto Save.",
@@ -4528,10 +4620,14 @@ if getgenv then
                 extTarget = state.extTarget,
                 noSpread = state.noSpread,
                 noRecoil = state.noRecoil,
+                wallPierce = state.wallPierce,
                 disableKillcam = state.disableKillcam,
                 spreadBlocks = state.spreadBlocks,
                 noSpreadRewrites = state.noSpreadRewrites,
                 recoilBlocks = state.recoilBlocks,
+                wallRewrites = state.wallRewrites,
+                wallTarget = wallPlan and wallPlan.part and ((wallPlan.model and wallPlan.model.Name or "?") .. ":" .. wallPlan.part.Name) or nil,
+                wallShift = wallPlan and wallPlan.shift or 0,
                 killcamBlocks = state.killcamBlocks,
                 killcamShade = HOOK.killcamShade ~= nil and HOOK.killcamShade.Enabled == true,
                 killcamHooked = HOOK.killcamOriginals ~= nil,
