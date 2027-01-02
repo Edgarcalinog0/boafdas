@@ -642,7 +642,10 @@ local negamax, qsearch
 
 qsearch = function(pos, alpha, beta, ply)
     Search.nodes += 1
-    if Search.nodes % 512 == 0 and os.clock() > Search.deadline then Search.stop = true end
+    if Search.nodes % 512 == 0 then
+        if os.clock() > Search.deadline then Search.stop = true end
+        if coroutine.isyieldable() then coroutine.yield() end
+    end
     if Search.stop then return 0 end
     if ply >= 100 then return evaluate(pos) end
     local side = pos.side
@@ -682,7 +685,10 @@ end
 
 negamax = function(pos, depth, alpha, beta, ply)
     Search.nodes += 1
-    if Search.nodes % 512 == 0 and os.clock() > Search.deadline then Search.stop = true end
+    if Search.nodes % 512 == 0 then
+        if os.clock() > Search.deadline then Search.stop = true end
+        if coroutine.isyieldable() then coroutine.yield() end
+    end
     if Search.stop then return 0 end
     if ply >= 100 then return evaluate(pos) end
     if depth <= 0 then return qsearch(pos, alpha, beta, ply) end
@@ -792,6 +798,7 @@ local function searchRoot(pos, thinkTime, maxDepth, seen, rootColor)
             end
             unapplyMove(pos, m, undoRoot)
             if Search.stop then break end
+            if coroutine.isyieldable() then coroutine.yield() end
             if draws and sc > 0 then sc = 0 end
             iterScores[i] = sc
             if sc > iterScore then iterScore = sc; iterBest = m end
@@ -1596,7 +1603,25 @@ local function startSearch(st, ply)
     refreshUI()
     task.spawn(function()
         local pos = positionFromGame(st)
-        local result = searchRoot(pos, session.thinkTime, 64, session.seen)
+        -- Run the search in its own coroutine and slice it across frames so a
+        -- 0.6s+ think never blocks the Roblox main thread / UI input.
+        local co = coroutine.create(function()
+            return searchRoot(pos, session.thinkTime, 64, session.seen)
+        end)
+        local result
+        while true do
+            if session.thinkToken ~= token or session.destroyed then return end
+            local ok, res = coroutine.resume(co)
+            if not ok then
+                session.lastError = "search: " .. tostring(res)
+                break
+            end
+            if coroutine.status(co) == "dead" then
+                result = res
+                break
+            end
+            task.wait()
+        end
         if session.thinkToken ~= token then return end
         session.thinking = false
         if session.destroyed then return end
